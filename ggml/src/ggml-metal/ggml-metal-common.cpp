@@ -49,8 +49,19 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
-// the most src1 rows of the few-row MMA kernels
-static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
+// the most src1 rows of the few-row MMA kernels for any src0, and for src0 with fewer than
+// GGML_METAL_MMA_SMALL_NE01 rows. Measured on an M5 Max with a 48-layer IQ4_XS MoE (Orca): the mat-mat kernels
+// made a forward of 17-64 tokens up to 2.2x slower, and keep losing on small weights up to 512 tokens
+static constexpr int64_t GGML_METAL_MMA_ROWS_MAX       = 64;
+static constexpr int64_t GGML_METAL_MMA_ROWS_MAX_SMALL = 512;
+static constexpr int64_t GGML_METAL_MMA_SMALL_NE01     = 2048;
+
+static bool ggml_metal_mul_mv_mma_rows_ok(const struct ggml_tensor * op) {
+    const int64_t ne11 = op->src[1]->ne[1];
+
+    return ne11 <= GGML_METAL_MMA_ROWS_MAX ||
+        (ne11 <= GGML_METAL_MMA_ROWS_MAX_SMALL && op->src[0]->ne[1] < GGML_METAL_MMA_SMALL_NE01);
+}
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
@@ -148,7 +159,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
 
     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
-        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && ggml_metal_mul_mv_mma_rows_ok(op) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }

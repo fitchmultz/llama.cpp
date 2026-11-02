@@ -396,6 +396,26 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// find_slot can move cells that hold rollback snapshots behind the ubatch's cells: their snapshot rows follow
+// them, slot k of cell src0 -> slot k of cell head + n_seqs + e
+static void set_input_rs_snap(ggml_tensor * s_copy_snap, const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+    if (!s_copy_snap) {
+        return;
+    }
+    GGML_ASSERT(ggml_backend_buffer_is_host(s_copy_snap->buffer));
+    int32_t * data = (int32_t *) s_copy_snap->data;
+
+    const uint32_t n_seqs  = ubatch->n_seqs;
+    const uint32_t n_extra = mctx->get_n_rs() - n_seqs;
+    const uint32_t size    = mctx->get_size();
+
+    for (uint32_t k = 1; k <= mctx->get_n_rs_seq(); ++k) {
+        for (uint32_t e = 0; e < n_extra; ++e) {
+            data[(k - 1)*n_extra + e] = (int32_t) (k*size) + mctx->s_copy_snap(n_seqs + e);
+        }
+    }
+}
+
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
@@ -410,6 +430,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->s_copy(i);
         }
     }
+
+    set_input_rs_snap(s_copy_snap, mctx, ubatch);
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
@@ -1134,6 +1156,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+
+    set_input_rs_snap(inp_rs->s_copy_snap, mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1180,6 +1204,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+
+    set_input_rs_snap(inp_rs->s_copy_snap, mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
@@ -1237,6 +1263,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+
+    set_input_rs_snap(inp_rs->s_copy_snap, mctx->get_recr(), ubatch);
 }
 
 bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
@@ -3891,6 +3919,13 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
 
+    const int64_t n_rs_seq = mctx_cur->get_n_rs_seq();
+    if (n_rs_seq > 0 && n_rs > n_seqs) {
+        inp->s_copy_snap = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (n_rs - n_seqs)*n_rs_seq);
+        ggml_set_input(inp->s_copy_snap);
+        ggml_set_name(inp->s_copy_snap, "rs_s_copy_snap");
+    }
+
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
 
@@ -3917,9 +3952,25 @@ ggml_tensor * llm_graph_context::build_rs(
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
 
-    return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
+    ggml_tensor * output_states = build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows);
+
+    // move the rollback snapshots of the cells after the ubatch's with their main state (see set_input_rs_snap);
+    // the gather runs before this layer writes the ubatch's own snapshots
+    if (inp->s_copy_snap) {
+        const int64_t n_extra = kv_state->get_n_rs() - n_seqs;
+        const int64_t n_snap  = inp->s_copy_snap->ne[0] / n_extra;
+        const int64_t size    = kv_state->get_size();
+
+        ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        ggml_tensor * snaps  = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, states, inp->s_copy_snap), state_size, n_extra, n_snap);
+
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, snaps,
+            ggml_view_3d(ctx0, s, state_size, n_extra, n_snap, s->nb[1], size*s->nb[1], (size + kv_state->get_head() + n_seqs)*s->nb[1])));
+    }
+
+    return output_states;
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

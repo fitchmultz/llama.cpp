@@ -1028,6 +1028,9 @@ public:
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
 
+    // ratio of decode-only wall time owed per prompt-admitting iteration (--decode-share, POST /props)
+    std::atomic<float> decode_share { -1.0f };
+
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
@@ -1124,6 +1127,12 @@ private:
     // Necessary similarity of prompt for slot selection
     float slot_prompt_similarity = 0.0f;
 
+    // decode share: prompt admission waits while the decode-only time owed by earlier
+    // prompt-admitting iterations is positive (see --decode-share)
+    int64_t t_share_debt_us = 0;
+    bool    share_active    = false;
+    bool    share_mixed     = false;
+
     std::string model_name; // name of the loaded model, to be used by API
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
@@ -1156,12 +1165,14 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            save_slots_before_sleep();
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
                 GGML_ABORT("failed to reload model after sleeping");
             }
+            restore_slots_after_sleep();
         }
         sleeping = new_state;
     }
@@ -1437,6 +1448,9 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_prompt_similarity = params_base.slot_prompt_similarity;
+        if (decode_share.load() < 0.0f) {
+            decode_share.store(params_base.decode_share);
+        }
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
@@ -2997,6 +3011,139 @@ private:
         return n_read;
     }
 
+    // writes the target state, context checkpoints and draft state of an idle slot to one file
+    bool slot_save_file(const server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err,
+                        error_type & err_type) const {
+        n_bytes = 0;
+        err_type = ERROR_TYPE_SERVER;
+
+        std::vector<char> packed;
+        try {
+            packed = slot.prompt.tokens.serialize();
+        } catch (const std::exception & e) {
+            err = e.what();
+            err_type = ERROR_TYPE_NOT_SUPPORTED;
+            return false;
+        }
+
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, filepath.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            err = "Unable to save slot";
+            return false;
+        }
+
+        size_t nwrite_ckpt = 0;
+        if (!save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
+            err = "Unable to save slot: incomplete context checkpoints";
+            return false;
+        }
+
+        size_t nwrite_dft = 0;
+        if (!save_slot_draft(filepath, slot, nwrite_dft)) {
+            err = "Unable to save slot: incomplete draft state";
+            return false;
+        }
+
+        n_bytes = nwrite + nwrite_ckpt + nwrite_dft;
+        return true;
+    }
+
+    // replaces the content of an idle slot with a file written by slot_save_file, clears the slot on failure
+    bool slot_load_file(server_slot & slot, const std::string & filepath, size_t & n_bytes, std::string & err) {
+        n_bytes = 0;
+
+        size_t nread = 0;
+        try {
+            size_t n_packed = 0;
+            llama_tokens packed;
+            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+            if (nread != 0) {
+                packed.resize(std::max<size_t>(1, n_packed));
+                nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+            }
+            if (nread == 0) {
+                throw std::runtime_error("No available space in KV cache or invalid slot save file");
+            }
+            packed.resize(n_packed);
+
+            server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+            if (restored.size() > (size_t) slot.n_ctx) {
+                throw std::runtime_error("Restored prompt does not fit in the slot context");
+            }
+
+            if (!restored.validate(ctx_tgt)) {
+                throw std::runtime_error("Invalid tokens in slot save file");
+            }
+
+            slot.prompt.clear();
+            slot.prompt.tokens = std::move(restored);
+        } catch (const std::exception & e) {
+            slot.prompt_clear();
+            err = e.what();
+            return false;
+        }
+
+        // nread is the end offset of the llama state payload within the file
+        const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, slot);
+        const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, slot);
+
+        n_bytes = nread + nread_ckpt + nread_dft;
+        return true;
+    }
+
+    // with --slot-save-path, idle sleep keeps the conversation caches on disk instead of discarding them
+    std::vector<std::pair<int, std::string>> sleep_slot_files;
+
+    void save_slots_before_sleep() {
+        sleep_slot_files.clear();
+        if (params_base.slot_save_path.empty()) {
+            return;
+        }
+        for (const auto & slot : slots) {
+            const std::string filepath = params_base.slot_save_path + "sleep-slot-" + std::to_string(slot.id) + ".bin";
+            if (slot.prompt.tokens.empty()) {
+                // drop a file left by an earlier sleep that ended with a restart instead of a wake
+                std::filesystem::remove(std::filesystem::u8path(filepath));
+                continue;
+            }
+            const int64_t t_start = ggml_time_us();
+            size_t n_bytes = 0;
+            std::string err;
+            error_type err_type;
+            if (slot_save_file(slot, filepath, n_bytes, err, err_type)) {
+                sleep_slot_files.emplace_back(slot.id, filepath);
+                SLT_INF(slot, "saved %zu tokens (%.3f MiB) for sleep in %.2f ms\n", slot.prompt.tokens.size(),
+                        n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+            } else {
+                SLT_WRN(slot, "failed to save for sleep: %s\n", err.c_str());
+                std::filesystem::remove(std::filesystem::u8path(filepath));
+            }
+        }
+    }
+
+    void restore_slots_after_sleep() {
+        for (const auto & [id_slot, filepath] : sleep_slot_files) {
+            server_slot * slot = get_slot_by_id(id_slot);
+            if (slot != nullptr) {
+                const int64_t t_start = ggml_time_us();
+                size_t n_bytes = 0;
+                std::string err;
+                if (slot_load_file(*slot, filepath, n_bytes, err)) {
+                    SLT_INF(*slot, "restored %zu tokens (%.3f MiB) after sleep in %.2f ms\n", slot->prompt.tokens.size(),
+                            n_bytes / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
+                } else {
+                    SLT_WRN(*slot, "failed to restore after sleep: %s\n", err.c_str());
+                }
+            }
+            std::filesystem::remove(std::filesystem::u8path(filepath));
+        }
+        sleep_slot_files.clear();
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3231,32 +3378,11 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    std::vector<char> packed;
-                    try {
-                        packed = slot->prompt.tokens.serialize();
-                    } catch (const std::exception & err) {
-                        send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
-                        break;
-                    }
-
-                    GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
-                    if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                    size_t n_bytes = 0;
+                    std::string err;
+                    error_type err_type;
+                    if (!slot_save_file(*slot, filepath, n_bytes, err, err_type)) {
+                        send_error(task, err, err_type);
                         break;
                     }
 
@@ -3269,7 +3395,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = n_bytes;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3293,41 +3419,12 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    size_t nread = 0;
-                    try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
-
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
-                        }
-
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
-                        }
-
-                        slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
-                    } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                    size_t n_bytes = 0;
+                    std::string err;
+                    if (!slot_load_file(*slot, filepath, n_bytes, err)) {
+                        send_error(task, "Unable to restore slot: " + err, ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3338,7 +3435,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = n_bytes;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3579,6 +3676,8 @@ private:
             }
         }
 
+        const int64_t t_iteration_start = ggml_time_us();
+
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -3665,6 +3764,13 @@ private:
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+        }
+
+        if (share_active) {
+            const int64_t t_iteration = ggml_time_us() - t_iteration_start;
+            t_share_debt_us = share_mixed
+                ? t_share_debt_us + (int64_t) (decode_share.load() * (float) t_iteration)
+                : std::max<int64_t>(0, t_share_debt_us - t_iteration);
         }
     }
 
@@ -3972,11 +4078,21 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
+        bool has_prompt = false;
+        for (const auto & slot : slots) {
+            has_prompt |= slot.is_processing() && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT);
+        }
+        share_active = decode_share.load() > 0.0f && params_base.cont_batching && !generating.empty() && has_prompt;
+        if (!share_active) {
+            t_share_debt_us = 0;
+        }
+        const int32_t n_generated = batch.size();
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
         // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
+        if ((params_base.cont_batching || batch.size() == 0) && !(share_active && t_share_debt_us > 0)) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
@@ -4593,6 +4709,8 @@ private:
                 }
             });
         }
+
+        share_mixed = batch.size() > n_generated;
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969
@@ -5876,15 +5994,25 @@ void server_routes::init_routes() {
         return res;
     };
 
-    this->post_props = [this](const server_http_req &) {
-        auto res = create_response();
+    this->post_props = [this](const server_http_req & req) {
+        // decode_share is an atomic outside the model state: changing it must not wake a sleeping server
+        auto res = create_response(true);
         if (!params.endpoint_props) {
             res->error(format_error_response("This server does not support changing global properties. Start it with `--props`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
         // update any props here
+        const json data = req.body.empty() ? json::object() : json::parse(req.body);
+        if (data.contains("decode_share")) {
+            const float value = data.at("decode_share").get<float>();
+            if (!(value >= 0.0f)) {
+                res->error(format_error_response("decode_share must be >= 0", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            ctx_server.decode_share.store(value);
+        }
 
-        res->ok({{ "success", true }});
+        res->ok({{ "success", true }, { "decode_share", ctx_server.decode_share.load() }});
         return res;
     };
 

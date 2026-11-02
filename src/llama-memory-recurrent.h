@@ -187,6 +187,10 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // rollback snapshots per cell, and the cell whose snapshot rows belong to cell head + i
+    uint32_t get_n_rs_seq() const;
+    int32_t  s_copy_snap(int i) const;
+
 private:
     const llama_memory_status status;
 

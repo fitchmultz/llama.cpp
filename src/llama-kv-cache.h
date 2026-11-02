@@ -35,7 +35,7 @@ public:
         // data for ggml_set_rows
         using idx_vec_t = std::vector<uint32_t>;
 
-        // number of streams: ns = s1 - s0 + 1
+        // the ubatch's streams are s0, s0 + step(), ..., s1 in sequence order
         uint32_t s0;
         uint32_t s1;
 
@@ -63,6 +63,13 @@ public:
 
         size_t n_stream() const {
             return strm.size();
+        }
+
+        // distance between consecutive streams of the ubatch, 1 unless the split was strided
+        uint32_t step() const {
+            const uint32_t ns = strm.size();
+
+            return ns > 1 ? (s1 - s0)/(ns - 1) : 1;
         }
 
         bool empty() const {

@@ -294,6 +294,9 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // snapshot rows of the cells after the ubatch's: I32 [(n_rs - n_seqs)*n_rs_seq], or null
+    ggml_tensor * s_copy_snap = nullptr;
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse

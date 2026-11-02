@@ -711,6 +711,7 @@ struct common_params {
     std::string media_path; // path to directory for loading media files
 
     float slot_prompt_similarity = 0.1f;
+    float decode_share           = 0.0f; // decode-only wall time owed per second of prompt-admitting iterations while slots generate (0 = disabled)
 
     // batched-bench params
     bool is_pp_shared   = false;
