@@ -330,6 +330,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 }
 
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
+constant short FC_lightning_indexer_nbptg [[function_constant(FC_LIGHTNING_INDEXER + 1)]];
 
 template<
     typename kd4x4_t,
@@ -351,7 +352,7 @@ kernel void kernel_lightning_indexer(
     constexpr short NHPTG = OP_LIGHTNING_INDEXER_NHPTG;
     constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG;
     constexpr short NSG   = OP_LIGHTNING_INDEXER_NSG;
-    constexpr short NBPTG = OP_LIGHTNING_INDEXER_NBPTG;
+    const     short NBPTG = FC_lightning_indexer_nbptg;
 
     constexpr short DK4  = DK/4;
     constexpr short DK8  = DK/8;
@@ -403,6 +404,80 @@ kernel void kernel_lightning_indexer(
 
     const int i_batch_0 = tgpig.y*NBPTG;
     const int n_batch   = min((int) NBPTG, args.n_batch - i_batch_0);
+
+    // when NH == 4 and NHPTG == 8, pack 2 batch rows per 8x8 MMA tile so all 8 rows are active
+    if (NH == 4 && NHPTG == 8) {
+        for (short ib = 0; ib < n_batch; ib += 2) {
+            const int i_batch0 = i_batch_0 + ib;
+            const int i_batch1 = i_batch_0 + ib + 1;
+            const bool has1    = (ib + 1) < n_batch;
+
+            device const char * pq0 = q + i_batch0*args.nbq2 + i_stream*args.nbq3;
+            device const char * pw0 = w + i_batch0*args.nbw1 + i_stream*args.nbw3;
+            device const char * pq1 = has1 ? (q + i_batch1*args.nbq2 + i_stream*args.nbq3) : pq0;
+            device const char * pw1 = has1 ? (w + i_batch1*args.nbw1 + i_stream*args.nbw3) : pw0;
+
+            for (short i = tiitg; i < NHPTG*DK4; i += NTG) {
+                const short ih = i/DK4;
+                const short i4 = i%DK4;
+                if (ih < 4) {
+                    device const float4 * q4 = (device const float4 *) (pq0 + ih*args.nbq1);
+                    sq4[ih*DK4 + i4] = half4(q4[i4]);
+                } else if (has1) {
+                    device const float4 * q4 = (device const float4 *) (pq1 + (ih - 4)*args.nbq1);
+                    sq4[ih*DK4 + i4] = half4(q4[i4]);
+                } else {
+                    sq4[ih*DK4 + i4] = half4(0.0h);
+                }
+            }
+
+            if (tiitg < 4) {
+                sw[tiitg] = ((device const float *) pw0)[tiitg];
+            } else if (tiitg < 8) {
+                sw[tiitg] = has1 ? ((device const float *) pw1)[tiitg - 4] : 0.0f;
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+            FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                simdgroup_half8x8 mq;
+                simdgroup_load(mq, sq + 8*i, DK, 0, false);
+                simdgroup_multiply_accumulate(mqk, mq, mk[i], mqk);
+            }
+
+            threadgroup float * pqk = sqk + sgitg*NHPTG*NKPSG;
+            simdgroup_store(mqk, pqk, NKPSG, 0, false);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tiisg < NKPSG) {
+                const int ik = i_kv + tiisg;
+                if (ik < args.n_kv) {
+                    float score0 = 0.0f;
+                    FOR_UNROLL (short ih = 0; ih < 4; ++ih) {
+                        score0 += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
+                    }
+                    device const half  * pm0 = (device const half  *) (m   + i_batch0*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                    device       float * pd0 = (device       float *) (dst + i_batch0*args.nb1  + i_stream*args.nb3);
+                    pd0[ik] = score0 + (float) pm0[ik];
+
+                    if (has1) {
+                        float score1 = 0.0f;
+                        FOR_UNROLL (short ih = 4; ih < 8; ++ih) {
+                            score1 += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
+                        }
+                        device const half  * pm1 = (device const half  *) (m   + i_batch1*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                        device       float * pd1 = (device       float *) (dst + i_batch1*args.nb1  + i_stream*args.nb3);
+                        pd1[ik] = score1 + (float) pm1[ik];
+                    }
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        return;
+    }
 
     for (short ib = 0; ib < n_batch; ++ib) {
         const int i_batch = i_batch_0 + ib;

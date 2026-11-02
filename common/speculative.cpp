@@ -210,6 +210,8 @@ struct common_speculative_impl {
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
+    virtual bool need_prompt() const { return false; }
+
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
@@ -1974,6 +1976,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
         // noop
     }
+
+    bool need_prompt() const override { return true; }
 };
 
 struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
@@ -2018,6 +2022,8 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
             common_ngram_map_draft(config[seq_id], *dp.prompt, dp.id_last, *dp.result);
         }
     }
+
+    bool need_prompt() const override { return true; }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         GGML_ASSERT((seq_id < (llama_seq_id) config.size()));
@@ -2102,6 +2108,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             mod.reset();
         }
     }
+
+    bool need_prompt() const override { return true; }
 
     void draft_one(
             llama_seq_id seq_id,
@@ -2290,6 +2298,8 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         sinfos[seq_id].cache_size = 0;
     }
+
+    bool need_prompt() const override { return true; }
 
     void draft_one(
             llama_seq_id seq_id,
@@ -2944,6 +2954,20 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     GGML_ASSERT(seq_id < (llama_seq_id) spec->dparams.size());
 
     return spec->dparams[seq_id];
+}
+
+bool common_speculative_need_prompt(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->need_prompt()) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
