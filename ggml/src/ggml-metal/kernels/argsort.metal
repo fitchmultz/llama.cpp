@@ -254,10 +254,11 @@ kernel void kernel_top_k_f32_i32(
         threadgroup atomic_uint * histo     [[threadgroup(0)]],
         threadgroup        uint * sh_bucket [[threadgroup(1)]],
         threadgroup        uint * sh_above  [[threadgroup(2)]],
-        threadgroup atomic_uint * out_count [[threadgroup(3)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+        ushort3   ntg[[threads_per_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 
     const uint ncols = args.ne00;
     const uint top_k = args.top_k;
@@ -316,29 +317,76 @@ kernel void kernel_top_k_f32_i32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0) {
-        atomic_store_explicit(out_count, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // emit everything above the threshold, then fill the rest from ties
+    // emit everything above the threshold, then fill the rest from the lowest-index ties: each simdgroup owns a
+    // contiguous chunk of the row, counts its picks, then writes them in index order from the prefix count of the
+    // chunks before it, so the picks do not depend on thread timing
     const uint threshold = prefix;
+    const uint n_above   = top_k - desired;
 
-    for (uint i = tid; i < ncols; i += ntg_x) {
-        if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
-            const uint pos = atomic_fetch_add_explicit(out_count, 1u, memory_order_relaxed);
-            dst_row[pos] = (int32_t) i;
-        }
+    const uint nsg   = (ntg_x + N_SIMDWIDTH - 1)/N_SIMDWIDTH;
+    const uint chunk = (ncols + nsg - 1)/nsg;
+    const uint c0    = min(ncols, sgitg*chunk);
+    const uint c1    = min(ncols, c0 + chunk);
+
+    uint na = 0;
+    uint nt = 0;
+    for (uint i = c0 + tiisg; i < c1; i += N_SIMDWIDTH) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        na += key >  threshold ? 1u : 0u;
+        nt += key == threshold ? 1u : 0u;
+    }
+    na = simd_sum(na);
+    nt = simd_sum(nt);
+
+    // the histogram is free after the last pass: entries [0, 32) count the chunk picks above the threshold,
+    // entries [32, 64) the chunk ties
+    if (tiisg == 0) {
+        atomic_store_explicit(&histo[sgitg],      na, memory_order_relaxed);
+        atomic_store_explicit(&histo[32 + sgitg], nt, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < ncols; i += ntg_x) {
-        if (ggml_top_k_f2ui(src0_row[i]) == threshold) {
-            const uint pos = atomic_fetch_add_explicit(out_count, 1u, memory_order_relaxed);
-            if (pos < top_k) {
-                dst_row[pos] = (int32_t) i;
+    uint run_above;
+    uint run_tie;
+    {
+        const uint ca = tiisg < nsg ? atomic_load_explicit(&histo[tiisg],      memory_order_relaxed) : 0u;
+        const uint ct = tiisg < nsg ? atomic_load_explicit(&histo[32 + tiisg], memory_order_relaxed) : 0u;
+        run_above = simd_shuffle(simd_prefix_exclusive_sum(ca), sgitg);
+        run_tie   = simd_shuffle(simd_prefix_exclusive_sum(ct), sgitg);
+    }
+
+    if (na == 0 && (nt == 0 || run_tie >= desired)) {
+        return;
+    }
+
+    for (uint i0 = c0; i0 < c1; i0 += N_SIMDWIDTH) {
+        const uint i = i0 + tiisg;
+
+        bool above = false;
+        bool tie   = false;
+        if (i < c1) {
+            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            above = key >  threshold;
+            tie   = key == threshold;
+        }
+
+        // rank within the simdgroup = picks in the lower lanes
+        const ulong va = (ulong) (simd_vote::vote_t) simd_ballot(above);
+        const ulong vt = (ulong) (simd_vote::vote_t) simd_ballot(tie);
+        const ulong lower = (1ul << tiisg) - 1ul;
+
+        if (above) {
+            dst_row[run_above + popcount(va & lower)] = (int32_t) i;
+        }
+        if (tie) {
+            const uint t = run_tie + popcount(vt & lower);
+            if (t < desired) {
+                dst_row[n_above + t] = (int32_t) i;
             }
         }
+
+        run_above += popcount(va);
+        run_tie   += popcount(vt);
     }
 }
 
