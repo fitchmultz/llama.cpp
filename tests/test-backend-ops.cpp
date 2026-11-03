@@ -13171,14 +13171,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
-    // TEMP orca-qsa-fa-perf: one 1024-token Orca QSA prefill ubatch (24 q heads, 2 kv heads, n_sel 2051) and dense comparators
-    for (int64_t kv : {32768, 104448}) {
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, false, 2051));
-    }
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 2051));
-    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 2048, 1024, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, true, false, 0));
-    }
 
     return test_cases;
 }
