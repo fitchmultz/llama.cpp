@@ -11289,6 +11289,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // weights with few rows take the few-row MMA kernels at prompt batch sizes while src0 rows x src1 rows <= 64*1024
+    for (auto [m, n] : std::vector<std::pair<int64_t, int64_t>>{{1, 1024}, {4, 1024}, {48, 1300}, {64, 1024}, {65, 1024}, {16, 4096}}) {
+        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K,
+                                 GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 512, {1, 1}, {1, 1}));
+        }
+    }
+
 #if 0
     {
         // Test paths in OpenCL

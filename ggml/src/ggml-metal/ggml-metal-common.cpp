@@ -56,11 +56,19 @@ static constexpr int64_t GGML_METAL_MMA_ROWS_MAX       = 64;
 static constexpr int64_t GGML_METAL_MMA_ROWS_MAX_SMALL = 512;
 static constexpr int64_t GGML_METAL_MMA_SMALL_NE01     = 2048;
 
+// the largest src0 rows x src1 rows product at which the few-row MMA kernels take any number of src1 rows.
+// The mat-mat kernels tile src0 by 64 rows, so a weight with few rows leaves most of the GPU idle: measured on an
+// M5 Max at 1024 and 2048 src1 rows and K 2560 and 10240, the few-row MMA kernels were 3-8x faster at 1-16 src0
+// rows and 2x faster at 64 x 1024, and broke even at about 128 x 1024 and 64 x 2048
+static constexpr int64_t GGML_METAL_MMA_ROWS_PRODUCT_MAX = 64*1024;
+
 static bool ggml_metal_mul_mv_mma_rows_ok(const struct ggml_tensor * op) {
+    const int64_t ne01 = op->src[0]->ne[1];
     const int64_t ne11 = op->src[1]->ne[1];
 
     return ne11 <= GGML_METAL_MMA_ROWS_MAX ||
-        (ne11 <= GGML_METAL_MMA_ROWS_MAX_SMALL && op->src[0]->ne[1] < GGML_METAL_MMA_SMALL_NE01);
+        (ne11 <= GGML_METAL_MMA_ROWS_MAX_SMALL && ne01 < GGML_METAL_MMA_SMALL_NE01) ||
+        ne01*ne11 <= GGML_METAL_MMA_ROWS_PRODUCT_MAX;
 }
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
