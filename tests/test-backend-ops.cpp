@@ -12296,6 +12296,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 2}, 8192, 67, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    // Sparse flash attention over prefill batches: the GQA heads of a query row share the index list.
+    // Covers query batches past the vec threshold, head groups that span two threadgroups (20 heads per KV head),
+    // short lists, sinks, ALiBi, softcap and the online softmax rescale.
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t nb : {33, 64}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, false, 2051));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, { 4, 1}, 4096, 64, true, false, 0,    0,     GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, false, 512));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {20, 1}, 4096, 64, true, true,  8.0f, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, false, 300));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096, 64, true, false, 0,    50.0f, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, false, 2051));
+        test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256, 2, {12, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, false, 2051));
+    }
+
     // sparse mask + quantized cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
@@ -13158,6 +13171,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // TEMP orca-qsa-fa-perf: one 1024-token Orca QSA prefill ubatch (24 q heads, 2 kv heads, n_sel 2051) and dense comparators
+    for (int64_t kv : {32768, 104448}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, false, 2051));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false, 2051));
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 2048, 1024, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}, true, false, 0));
+    }
 
     return test_cases;
 }

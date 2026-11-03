@@ -3513,6 +3513,77 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
     return GGML_PAD(sizeof(int32_t)*(size_t) n_kv_max_padded*ne31*ne32*ne33, 16);
 }
 
+// the sparse tensor API kernel takes the query heads of a GQA group as the rows of its matmul tiles, which requires
+// one index list per query row for all heads (a mask broadcast over the heads)
+static bool ggml_metal_op_flash_attn_ext_use_sparse_tensor(const ggml_tensor * op, bool has_tensor) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (!has_tensor || ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) <= 0) {
+        return false;
+    }
+
+    if (op->src[3]->ne[2] != 1) {
+        return false;
+    }
+
+    const int64_t dk = op->src[1]->ne[0];
+    const int64_t dv = op->src[2]->ne[0];
+
+    if (!((dk == 128 && dv == 128) || (dk == 256 && dv == 256))) {
+        return false;
+    }
+
+    if (op->src[1]->type != GGML_TYPE_F16 && op->src[1]->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+
+    // one threadgroup per query row and head group: small batches do not fill the GPU - the split vec kernel is faster there
+    return op->src[0]->ne[1] > 32;
+}
+
+// build the per-row lists of the finite mask entries, padded with -1 to n_kv_max_padded
+static void ggml_metal_op_flash_attn_ext_sparse_idx(
+        ggml_metal_op_t ctx,
+        const ggml_tensor * op,
+        int n_kv_max,
+        int n_kv_max_padded,
+        ggml_metal_buffer_id bid_mask,
+        ggml_metal_buffer_id bid_idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb3, op->src[3], nb);
+
+    assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
+
+    GGML_ASSERT(ne30 == op->src[1]->ne[1]);
+
+    ggml_metal_kargs_flash_attn_ext_vec_idx args = {
+        /*.ne30              =*/ ne30,
+        /*.ne31              =*/ ne31,
+        /*.ne32              =*/ ne32,
+        /*.ne33              =*/ ne33,
+        /*.nb31              =*/ nb31,
+        /*.nb32              =*/ nb32,
+        /*.nb33              =*/ nb33,
+        /*.n_kv_max          =*/ n_kv_max,
+        /*.n_kv_max_padded   =*/ n_kv_max_padded,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_mask, 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+
+    int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), 256);
+    nth = std::max(32, (nth/32)*32);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+}
+
 int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3701,7 +3772,80 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
+    if (use_sparse && ggml_metal_op_flash_attn_ext_use_sparse_tensor(op, props_dev->has_tensor)) {
+        // sparse tensor API kernel
+        const int nhptg = OP_FLASH_ATTN_EXT_SPARSE_TENSOR_NHPTG; // query heads per threadgroup
+        const int ncpsg = OP_FLASH_ATTN_EXT_SPARSE_TENSOR_NCPSG; // cache items per iteration
+        const int nsg   = OP_FLASH_ATTN_EXT_SPARSE_TENSOR_NSG;
+
+        GGML_ASSERT(n_kv_max_padded % ncpsg == 0);
+        GGML_ASSERT(ne02 % ne12 == 0 && ne03 % ne13 == 0);
+
+        ggml_metal_op_flash_attn_ext_sparse_idx(ctx, op, n_kv_max_sparse, n_kv_max_padded, bid_src3, bid_idx);
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_metal_kargs_flash_attn_ext_vec args = {
+            /*.ne01          =*/ ne01,
+            /*.ne02          =*/ ne02,
+            /*.ne03          =*/ ne03,
+            /*.nb01          =*/ nb01,
+            /*.nb02          =*/ nb02,
+            /*.nb03          =*/ nb03,
+            /*.ne11          =*/ ne11,
+            /*.ne_12_2       =*/ ne12,
+            /*.ne_12_3       =*/ ne13,
+            /*.ns10          =*/ (int32_t) (nb11/nb10),
+            /*.nb11          =*/ nb11,
+            /*.nb12          =*/ nb12,
+            /*.nb13          =*/ nb13,
+            /*.ns20          =*/ (int32_t) (nb21/nb20),
+            /*.nb21          =*/ nb21,
+            /*.nb22          =*/ nb22,
+            /*.nb23          =*/ nb23,
+            /*.ne31          =*/ ne31,
+            /*.ne32          =*/ ne32,
+            /*.ne33          =*/ ne33,
+            /*.nb31          =*/ nb31,
+            /*.nb32          =*/ nb32,
+            /*.nb33          =*/ nb33,
+            /*.ne1           =*/ ne1,
+            /*.ne2           =*/ ne2,
+            /*.ne3           =*/ ne3,
+            /*.scale         =*/ scale,
+            /*.max_bias      =*/ max_bias,
+            /*.m0            =*/ m0,
+            /*.m1            =*/ m1,
+            /*.n_head_log2   =*/ n_head_log2,
+            /*.logit_softcap =*/ logit_softcap,
+            /*.n_kv_max_padded =*/ n_kv_max_padded,
+        };
+
+        // shared memory layout: queries and gathered K/V rows (16-bit), scores (float), probabilities (16-bit),
+        // row scale (float), rescale flag (int)
+        const size_t smem = GGML_PAD((nhptg*ne00 + ncpsg*ne00)*sizeof(ggml_fp16_t) + nhptg*ncpsg*(sizeof(float) + sizeof(ggml_fp16_t)) + nhptg*sizeof(float) + sizeof(int32_t), 16);
+
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_tensor(lib, op, has_sinks, has_bias, has_scap);
+
+        GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+        ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+        ggml_metal_encoder_set_buffer  (enc, bid_idx,  6);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        const int nhg = (ne02/ne12 + nhptg - 1)/nhptg; // head groups per KV head
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne12*nhg, ne03, 32, nsg, 1);
+    } else if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
         // tensor API kernel
         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_TENSOR_NCPSG; // cache values per threadgroup
@@ -3977,33 +4121,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool has_kvpad = !use_sparse && ne11 % ncpsg != 0;
 
         if (use_sparse) {
-            assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
-
-            GGML_ASSERT(ne30 == ne11);
-
-            ggml_metal_kargs_flash_attn_ext_vec_idx args0 = {
-                /*.ne30              =*/ ne30,
-                /*.ne31              =*/ ne31,
-                /*.ne32              =*/ ne32,
-                /*.ne33              =*/ ne33,
-                /*.nb31              =*/ nb31,
-                /*.nb32              =*/ nb32,
-                /*.nb33              =*/ nb33,
-                /*.n_kv_max          =*/ n_kv_max_sparse,
-                /*.n_kv_max_padded   =*/ n_kv_max_padded,
-            };
-
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
-
-            ggml_metal_encoder_set_pipeline(enc, pipeline0);
-            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
-            ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
-
-            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
-            nth = std::max(32, (nth/32)*32);
-
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+            ggml_metal_op_flash_attn_ext_sparse_idx(ctx, op, n_kv_max_sparse, n_kv_max_padded, bid_src3, bid_idx);
 
             need_sync = true;
         }
