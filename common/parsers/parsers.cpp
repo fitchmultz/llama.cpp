@@ -15,7 +15,9 @@ void foreach_function(const json & tools, const std::function<void(size_t, const
 
 void foreach_parameter(const json & function, const std::function<void(size_t, const common_chat_schema_property &, const common_chat_schema_document_ptr &)> & fn) {
     auto         params = common_chat_tool_parameters(function);
-    auto         doc    = std::make_shared<const common_chat_schema_document>(common_chat_schema_from_json(params));
+    auto         doc    = std::make_shared<const common_chat_schema_document>(
+        params.contains("properties") ? common_chat_schema_object_properties_from_json(params)
+                                      : common_chat_schema_from_json(params));
     const auto * object = dynamic_cast<const common_chat_schema_object *>(doc->root.get());
     if (!object) {
         return;

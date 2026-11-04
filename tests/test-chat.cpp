@@ -3591,6 +3591,43 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).expect_reconstruction().run();
 
+        const common_chat_tool search_tool{
+            "mcp_search",
+            "Find tools by query or enable a tool family.",
+            R"({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "enable": {
+                        "type": "array",
+                        "items": {"anyOf": [
+                            {"type": "string", "const": "gateway"},
+                            {"type": "string", "const": "script"}
+                        ]},
+                        "minItems": 1,
+                        "uniqueItems": true
+                    },
+                    "server": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "offset": {"type": "integer", "minimum": 0}
+                },
+                "anyOf": [
+                    {"type": "object", "required": ["query"]},
+                    {"type": "object", "required": ["enable"]}
+                ]
+            })",
+        };
+        for (const auto & [parameter, arguments] : std::vector<std::pair<std::string, std::string>>{
+                 {"<parameter=query>\nvideo transcript\n</parameter>\n", R"({"query":"video transcript"})"},
+                 {"<parameter=enable>\n[\"script\"]\n</parameter>\n", R"({"enable":["script"]})"},
+             }) {
+            tst.test("<tool_call>\n<function=mcp_search>\n" + parameter + "</function>\n</tool_call>")
+                .tools({ search_tool })
+                .expect_tool_calls({{ "mcp_search", arguments, {} }})
+                .expect_reconstruction()
+                .run();
+        }
+
         tst.test(
                "<tool_call>\n"
                "<function=special_function>\n"

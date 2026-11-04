@@ -344,8 +344,14 @@ class common_chat_schema_builder {
   public:
     common_chat_schema_builder(const common_json & root, common_chat_schema_document & doc) : root_(root), doc_(doc) {}
 
-    common_chat_schema_ptr build() {
-        auto node = build_node(root_, "#");
+    common_chat_schema_ptr build(bool object_properties = false) {
+        common_chat_schema_ptr node;
+        if (object_properties) {
+            depth_guard guard(depth_);
+            node = build_object(root_, "#");
+        } else {
+            node = build_node(root_, "#");
+        }
         for (auto & entry : refs_) {
             doc_.refs[entry.first] = std::move(entry.second);
         }
@@ -359,6 +365,12 @@ class common_chat_schema_builder {
 common_chat_schema_document common_chat_schema_from_json(const common_json & schema) {
     common_chat_schema_document doc;
     doc.root = common_chat_schema_builder(schema, doc).build();
+    return doc;
+}
+
+common_chat_schema_document common_chat_schema_object_properties_from_json(const common_json & schema) {
+    common_chat_schema_document doc;
+    doc.root = common_chat_schema_builder(schema, doc).build(true);
     return doc;
 }
 

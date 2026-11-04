@@ -196,3 +196,6 @@ using common_chat_schema_document_ptr = std::shared_ptr<const common_chat_schema
 
 // Throws std::runtime_error when the schema falls outside the supported subset.
 common_chat_schema_document common_chat_schema_from_json(const common_json & schema);
+
+// Project declared object properties for named arguments; resolve $refs against the original schema.
+common_chat_schema_document common_chat_schema_object_properties_from_json(const common_json & schema);
